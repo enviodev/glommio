@@ -1355,6 +1355,8 @@ impl LocalExecutor {
         loop {
             self.reactor.sys.install_eventfd();
             if self.need_preempt() {
+                // If nothing ran yet, tasks may still be ready: `run` must not park then.
+                ran |= !self.queues.borrow().active_executors.is_empty();
                 break;
             }
             if !self.run_one_task_queue() {
@@ -4345,5 +4347,81 @@ mod test {
 
         #[cfg(feature = "native-tls")]
         assert!(unsafe { LOCAL_EX.is_null() });
+    }
+
+    /// A preemption that arrives before the first task has run must not look
+    /// like an empty queue, or `run` parks with a task ready.
+    #[cfg(not(feature = "native-tls"))]
+    #[test]
+    fn preempted_before_first_task_is_not_idle() {
+        let ex = LocalExecutor::default();
+        LOCAL_EX.set(&ex, || {
+            let preempt = || {
+                ex.parker
+                    .poll_io(|| Some(Duration::from_micros(1)))
+                    .unwrap();
+                while !ex.need_preempt() {
+                    std::hint::spin_loop();
+                }
+            };
+
+            preempt();
+            assert!(!ex.run_task_queues(), "nothing is ready, so it may park");
+
+            let ran = Rc::new(Cell::new(false));
+            ex.spawn_into(
+                enclose! { (ran) async move { ran.set(true) } },
+                TaskQueueHandle::default(),
+            )
+            .unwrap()
+            .detach();
+            preempt();
+            assert!(ex.run_task_queues(), "a task is ready, so it must not park");
+            assert!(!ran.get(), "the preemption came before the task");
+
+            while !ran.get() {
+                ex.parker
+                    .poll_io(|| Some(Duration::from_millis(100)))
+                    .unwrap();
+                ex.run_task_queues();
+            }
+        });
+    }
+
+    /// One task that is ready at all times: the executor must never park.
+    #[test]
+    fn executor_does_not_park_with_a_ready_task() {
+        let turns = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(enclose! { (turns) move || {
+            LocalExecutorBuilder::new(Placement::Unbound)
+                .preempt_timer(Duration::from_micros(10))
+                .make()
+                .unwrap()
+                .run(async {
+                    for _ in 0..200_000 {
+                        turns.fetch_add(1, Ordering::Relaxed);
+                        // Ready again at once, through the waker.
+                        let mut woken = false;
+                        poll_fn(|cx| {
+                            if std::mem::replace(&mut woken, true) {
+                                return Poll::Ready(());
+                            }
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        })
+                        .await;
+                    }
+                });
+            done_tx.send(()).unwrap();
+        }});
+        // However slow the machine is, only an executor that sleeps makes no progress at all.
+        let mut seen = 0;
+        while let Err(e) = done_rx.recv_timeout(Duration::from_secs(10)) {
+            assert_eq!(e, std::sync::mpsc::RecvTimeoutError::Timeout);
+            let now = turns.load(Ordering::Relaxed);
+            assert!(now > seen, "parked with a task ready after {now} turns");
+            seen = now;
+        }
     }
 }
