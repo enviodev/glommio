@@ -13,7 +13,7 @@ on:
 
 jobs:
   doc:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
@@ -34,7 +34,7 @@ jobs:
     #   run: cargo deadlinks --dir target/doc/glommio
 
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
@@ -48,7 +48,7 @@ jobs:
         run: cargo build --all --all-targets
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Normal runs take a few minutes; fail a hung run fast rather than at
     # GitHub's 6-hour default.
     timeout-minutes: 20
@@ -60,6 +60,7 @@ jobs:
       - name: Cache setup
         uses: ./.github/actions/cache-setup
 
+      # Pinned: the linter tests fail when a newer clippy or cargo-sort is stricter.
       - name: Install cargo helpers and test all targets
         run: |
           cat << EOF > "run-gha-workflow.sh"
@@ -67,8 +68,9 @@ jobs:
           echo "`nproc` CPU(s) available"
           rustup install 1.70
           rustup show
-          rustup default stable
-          cargo install cargo-sort
+          rustup toolchain install 1.99.1 --component clippy,rustfmt
+          rustup default 1.99.1
+          cargo install cargo-sort --version 2.1.4
           cargo test -- --test-threads=`nproc`
           EOF
           sudo -E bash -c "ulimit -Sl 512 && ulimit -Hl 512 && bash run-gha-workflow.sh"
